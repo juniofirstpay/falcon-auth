@@ -49,7 +49,7 @@ from .enforcer import (
     build_enforcer,
     normalise_registry,
 )
-from .recheck import Recheck
+from .recheck import NONE, PROMOTIONS, Recheck
 from .grants import GrantKind, GrantRegister, GrantRow, Selection, select
 from .resolver import (
     AuthenticatedUser,
@@ -78,8 +78,10 @@ __all__ = (
     "Selection",
     "select",
     "MODEL_TEXT",
+    "NONE",
     "normalise_registry",
     "PolicyError",
+    "PROMOTIONS",
     "Recheck",
     "Registry",
     "Resolver",

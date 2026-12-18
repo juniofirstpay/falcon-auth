@@ -307,6 +307,11 @@ The routine copy errs in a second direction: it may *lack* a grant auth added si
 (onboarding finished, a delegation created), so the customer is refused for up to `routine_ttl`
 on a copy alone. `require(..., recheck=PROMOTIONS)` re-reads once, fresh, before such a refusal.
 
+```python
+from falcon_auth import PROMOTIONS, Recheck   # also NONE; all three from falcon_auth.entitlement too
+require(enforcer, resolver, "person:read", recheck=PROMOTIONS)
+```
+
 | `Recheck` member | the refusal it re-checks |
 |---|---|
 | `ONBOARDING_INCOMPLETE` | `OnboardingIncomplete`, 423 PLAT0114 (RUL-187) |
