@@ -207,9 +207,18 @@ class SubjectNotReachable(AuthzError):
     without a live delegation (H4), a shadow session's missing or wrong header (H2), a header on an
     OPERATOR-only route (RUL-177) -- so the response never reveals whether a subject exists or who
     is delegated to whom. The cause is the log's, in ``trace``.
+
+    ``cause`` is for the caller's own decisions (``require(recheck=)``, falcon-auth#51): a plain
+    attribute, never in ``extras`` and never on the wire.
     """
 
     plat_code: ClassVar[str] = "PLAT0008"
+
+    def __init__(
+        self, description: str | None = None, *, cause: str | None = None, **extras: Any
+    ) -> None:
+        self.cause = cause
+        super().__init__(description, **extras)
 
 
 class CallbackSignatureInvalid(Unauthenticated):

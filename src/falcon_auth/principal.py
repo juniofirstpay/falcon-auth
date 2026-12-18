@@ -22,11 +22,15 @@ Protocol, or stay separate is A4's question, and it is open.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from .trustcontext import SESSION_TRUST_ELEVATED
 
-__all__ = ("Principal",)
+__all__ = ("ContextSource", "Principal")
+
+#: Where a principal's trust context came from: a fetch, the routine copy, or the last-good copy
+#: served while auth was down (falcon-auth#51).
+ContextSource = Literal["fresh", "copy", "last_good"]
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,12 @@ class Principal:
     opened_by: str | None = None
     #: The delegation ``ref`` when a subject grant opened it (H7).
     opened_by_delegation: str | None = None
+    #: Where the trust context came from. ``AuthServiceResolver`` sets both this and the age; a
+    #: principal built any other way reads as ``"fresh"`` and is never re-checked (falcon-auth#51).
+    #: Not part of equality: two principals differing only here are the same caller.
+    context_source: ContextSource = field(default="fresh", compare=False)
+    #: The context's age in seconds: ``0.0`` fresh, the copy's real age, ``inf`` if unknown.
+    context_age_s: float = field(default=0.0, compare=False)
 
     def holds(self, entitlement: str) -> bool:
         return entitlement in self.entitlements

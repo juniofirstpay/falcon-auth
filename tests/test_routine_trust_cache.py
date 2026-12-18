@@ -267,10 +267,10 @@ async def test_require_without_fresh_still_works_with_a_resolver_that_predates_i
 
 async def test_context_reports_zero_for_a_fresh_fetch_and_the_real_age_of_a_copy():
     auth, _, clock, resolver = _setup()
-    _, age = await resolver._context("sess-1", "user-1", consequential=False)
+    _, age, _ = await resolver._context("sess-1", "user-1", consequential=False)
     assert age == 0.0
     clock.now += 42
-    _, age = await resolver._context("sess-1", "user-1", consequential=False)
+    _, age, _ = await resolver._context("sess-1", "user-1", consequential=False)
     assert age == 42
     assert auth.calls == 1
 
@@ -282,7 +282,7 @@ async def test_max_age_tightens_the_routine_bound_and_never_loosens_it(max_age, 
     auth, _, clock, resolver = _setup(routine_ttl=120)
     await resolver.resolve(_User())
     clock.now += 60
-    _, age = await resolver._context("sess-1", "user-1", consequential=False, max_age=max_age)
+    _, age, _ = await resolver._context("sess-1", "user-1", consequential=False, max_age=max_age)
     assert auth.calls == calls
     assert age == (60 if calls == 1 else 0.0)
 
@@ -293,7 +293,7 @@ async def test_max_age_does_not_bound_the_last_good_copy_and_its_age_is_reported
     clock.now += 500
     auth.next = AuthzUnavailable("down")
     with capture_logs() as logs:
-        context, age = await resolver._context(
+        context, age, _ = await resolver._context(
             "sess-1", "user-1", consequential=False, max_age=60)
     assert context.user_ref == "user-1"
     assert age == 500
@@ -348,7 +348,7 @@ async def test_an_entry_written_by_0_9_is_still_a_last_good_copy_of_unknown_age(
     mem.store["lastgood:sess-1"] = old.model_dump_json()
     auth.next = AuthzUnavailable("down")
     with capture_logs():
-        context, age = await resolver._context("sess-1", "user-1", consequential=False)
+        context, age, _ = await resolver._context("sess-1", "user-1", consequential=False)
     assert context.user_ref == "user-1"
     assert age == math.inf
 

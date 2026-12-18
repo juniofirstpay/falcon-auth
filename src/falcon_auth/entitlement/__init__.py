@@ -49,6 +49,7 @@ from .enforcer import (
     build_enforcer,
     normalise_registry,
 )
+from .recheck import Recheck
 from .grants import GrantKind, GrantRegister, GrantRow, Selection, select
 from .resolver import (
     AuthenticatedUser,
@@ -79,6 +80,7 @@ __all__ = (
     "MODEL_TEXT",
     "normalise_registry",
     "PolicyError",
+    "Recheck",
     "Registry",
     "Resolver",
     "UnregisteredGrant",

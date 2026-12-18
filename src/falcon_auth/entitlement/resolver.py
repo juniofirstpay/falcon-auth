@@ -66,7 +66,7 @@ from ..errors import (
     TokenSuperseded,
     Unauthenticated,
 )
-from ..principal import Principal
+from ..principal import ContextSource, Principal
 from ..trustcontext import (
     SESSION_STATE_ENABLED,
     TrustContext,
@@ -190,7 +190,7 @@ class AuthServiceResolver:
             await logger.awarning("no session claim on the token; refusing", claim=self._session_claim)
             raise Unauthenticated("token carries no session reference")
 
-        context, age = await self._context(
+        context, age, source = await self._context(
             str(session_ref), str(user.id), consequential=consequential,
             max_age=0.0 if fresh else self._jti_staleness,
         )
@@ -209,7 +209,7 @@ class AuthServiceResolver:
             # consequential read, so an outage now is 503 (C-066 §2: indeterminate, never a guess)
             # rather than a refusal of a token that may be the current one. The fresh read
             # rewrites the copy, so the next request is served from it again.
-            context, age = await self._context(
+            context, age, source = await self._context(
                 str(session_ref), str(user.id), consequential=True, max_age=0.0,
             )
             _assert_session_live(context)
@@ -217,9 +217,9 @@ class AuthServiceResolver:
                 user.get(JTI_CLAIM), context, age=age,
                 jti_staleness=self._jti_staleness, strict=self._strict_current_jti,
             )
-        return self._principal(context)
+        return self._principal(context, source, age)
 
-    def _principal(self, context: TrustContext) -> Principal:
+    def _principal(self, context: TrustContext, source: ContextSource, age: float) -> Principal:
         return Principal(
             user_ref=context.user_ref,
             entitlements=self._compose(context.user_ref, list(context.grants)),
@@ -231,6 +231,7 @@ class AuthServiceResolver:
             actor_kind=context.actor_kind,
             session_kind=context.session_kind,
             delegations=tuple(context.delegations),
+            context_source=source, context_age_s=age,
         )
 
     # ── the composition, now one half ────────────────────────────────────────────
@@ -249,11 +250,12 @@ class AuthServiceResolver:
     async def _context(
         self, session_ref: str, user_ref: str, *, consequential: bool,
         max_age: float | None = None,
-    ) -> tuple[TrustContext, float]:
-        """The session's trust context, and its age in seconds.
+    ) -> tuple[TrustContext, float, ContextSource]:
+        """The session's trust context, its age in seconds, and where it came from.
 
         The age is ``0.0`` for a fresh fetch, the real age of a cached or last-good copy, and
-        ``math.inf`` when unknown (a copy written by 0.9.x).
+        ``math.inf`` when unknown (a copy written by 0.9.x). The source is ``"fresh"`` for a fetch,
+        ``"copy"`` for the routine copy, ``"last_good"`` for the copy served while auth is down.
 
         ``max_age`` tightens the ROUTINE read only: a cached copy is served while younger than
         ``min(routine_ttl, max_age)``; ``0`` forces a fresh read. It does not bound the
@@ -264,7 +266,7 @@ class AuthServiceResolver:
                 else min(self._cache.routine_ttl, max_age)
             cached = await self._cached(session_ref) if bound > 0 else None
             if cached is not None and cached[1] < bound:
-                return cached[0].project(), cached[1]
+                return cached[0].project(), cached[1], "copy"
         try:
             context = await self._client.fetch(session_ref, user_ref=user_ref)
         except SessionMiss:
@@ -285,14 +287,14 @@ class AuthServiceResolver:
                 session_ref_hash=_ref_hash(session_ref),
                 age_s=None if math.isinf(age) else round(age, 1),
             )
-            return context.project(), age
+            return context.project(), age, "last_good"
 
         if context.session_state == SESSION_STATE_ENABLED:
             await self._cache.write(context)
         else:
             # Revoked, but answered 200 (see `_assert_session_live`): never a copy to serve.
             await self._forget(session_ref)
-        return context, 0.0
+        return context, 0.0, "fresh"
 
     async def _cached(self, session_ref: str) -> tuple[TrustContext, float] | None:
         """The routine copy, or None. A cache that fails is a miss: the read goes to auth."""
