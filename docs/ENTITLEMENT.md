@@ -129,15 +129,25 @@ the require(...) hook runs
 │
 ├─ req.context.principal = principal
 │
-└─ enforcer.allows_principal(principal, "orders:create")        enforcer.py
+├─ enforcer.allows_principal(principal, "orders:create")        enforcer.py
+│  │
+│  └─ opened_by(subjects, capability)
+│     │   for each subject, in the caller's order:
+│     │      casbin: g(subject, entitlement) && entitlement -> capability
+│     │      first match wins, and the loop RECORDS which one
+│     │
+│     ├─ something matched  ──►  the handler runs
+│     └─ nothing matched    ──►  the refusal (CapabilityDenied, OnboardingIncomplete, ...)
+│
+└─ the refusal, if `recheck=` names it AND principal.context_source == "copy"   (#51)
    │
-   └─ opened_by(subjects, capability)
-      │   for each subject, in the caller's order:
-      │      casbin: g(subject, entitlement) && entitlement -> capability
-      │      first match wins, and the loop RECORDS which one
-      │
-      ├─ something matched  ──►  the handler runs
-      └─ nothing matched    ──►  CapabilityDenied
+   └─ resolver.resolve(user, consequential=False, fresh=True), decide once more
+         passes                      ──►  overturned: the handler runs
+         the same refusal            ──►  confirmed: raised
+         another refusal, SessionMiss, TokenSuperseded, a 503 from the register
+                                     ──►  changed: that answer stands
+         auth cannot answer (unavailable, misconfigured, a last-good copy), or the re-read fails
+                                     ──►  no_answer: the ORIGINAL refusal
 ```
 
 ---
@@ -290,6 +300,42 @@ the routine copy nor as last-good. Step-up never reads through this cache (`docs
 
 Each copy carries its fetch time, so ages are real across workers. An entry written by 0.9.x has
 none: its age is unknown, so it is never served as fresh, only as last-good.
+
+### Re-checking a refusal against a fresh read (`require(recheck=)`, falcon-auth#51)
+
+The routine copy errs in a second direction: it may *lack* a grant auth added since it was taken
+(onboarding finished, a delegation created), so the customer is refused for up to `routine_ttl`
+on a copy alone. `require(..., recheck=PROMOTIONS)` re-reads once, fresh, before such a refusal.
+
+```python
+from falcon_auth import PROMOTIONS, Recheck   # also NONE; all three from falcon_auth.entitlement too
+require(enforcer, resolver, "person:read", recheck=PROMOTIONS)
+```
+
+| `Recheck` member | the refusal it re-checks |
+|---|---|
+| `ONBOARDING_INCOMPLETE` | `OnboardingIncomplete`, 423 PLAT0114 (RUL-187) |
+| `NO_LIVE_DELEGATION` | `SubjectNotReachable` from a missing live delegation, 404 PLAT0008 (C-053 H4). The shadow and operator-only causes never qualify |
+| `CAPABILITY_DENIED` | `CapabilityDenied`. Selectable, not in `PROMOTIONS` |
+
+`PROMOTIONS` is the first two; `NONE` (the default) is v0.10.0's behaviour exactly. Matched by exact
+class, so `SessionMiss` never qualifies. Only a refusal decided on the routine copy
+(`Principal.context_source == "copy"`) is re-checked, so a cold read, `fresh=True`,
+`consequential=True` and a served last-good copy never cost a second call; at most one extra
+resolve per request. The resolver must accept `fresh=` (or `**kwargs`): `require()` refuses one that
+does not at import, when `recheck` is set.
+
+One INFO line per re-check, `authz: recheck`, with `outcome`:
+
+| outcome | meaning | the request gets |
+|---|---|---|
+| `overturned` | the fresh read passes | the handler runs; the copy now holds the new grant |
+| `confirmed` | the same refusal | that refusal |
+| `changed` | a different refusal, or auth's answer about the user (`SessionMiss`, `TokenSuperseded`, a grant missing from the register) | that answer |
+| `no_answer` | auth could not answer: `AuthzUnavailable` and subclasses, `AuthzMisconfigured`, or only a last-good copy; or the re-read failed outright (a host cache or wrapper resolver raising) | the **original** refusal, never a 5xx |
+
+Fields: `outcome`, `denial`, `result` (`changed` and `no_answer` only), `capability`,
+`uri_template`, `copy_age_s`. No user, session or `Subject-Ref` value.
 
 ### The current token (C-078 §5)
 
