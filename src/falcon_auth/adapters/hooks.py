@@ -463,8 +463,9 @@ def require(
     fresh=True)``, so the resolver must accept ``fresh`` (or ``**kwargs``) -- refused here, at
     import, otherwise. The fresh answer then stands: a pass overturns the refusal, and a refusal
     or an answer about the user (``SessionMiss``, ``TokenSuperseded``) is raised as it is. When auth
-    cannot answer -- unavailable, misconfigured, or only a last-good copy served -- the ORIGINAL
-    refusal stands, so a re-check is never worse than none. One INFO line per re-check, ``authz:
+    cannot answer -- unavailable, misconfigured, or only a last-good copy served -- or the re-read
+    fails outright (a host cache or wrapper resolver raising), the ORIGINAL refusal stands, so a
+    re-check is never worse than none. One INFO line per re-check, ``authz:
     recheck``, carries no user or session data. Default ``NONE``: v0.10.0's behaviour exactly.
     """
     _bind(enforcer, "knows", param="enforcer", factory="require")
@@ -607,7 +608,7 @@ def require(
         original = denial
 
         # The re-check (falcon-auth#51): one fresh read, then the fresh answer stands.
-        fresh_error: AuthzError | None = None
+        fresh_error: Exception | None = None
         try:
             fresh_principal = await resolver.resolve(user, consequential=False, fresh=True)
         except (AuthzUnavailable, AuthzMisconfigured) as e:
@@ -615,6 +616,11 @@ def require(
         except AuthzError as e:
             log_recheck("changed", original, principal, req, result=type(e).__name__)
             raise
+        except Exception as e:  # noqa: BLE001 -- no answer at all, so never a 5xx of our making
+            # Not auth's answer: the re-read itself failed -- a host Cache whose write raises
+            # after a good fetch, or a host wrapper resolver raising something of its own. With
+            # recheck off this request would have been refused, so it still is (falcon-auth#51).
+            fresh_error = e
         if fresh_error is not None:
             log_recheck("no_answer", original, principal, req, result=type(fresh_error).__name__)
             raise original

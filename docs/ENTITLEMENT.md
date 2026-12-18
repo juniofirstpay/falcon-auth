@@ -146,7 +146,7 @@ the require(...) hook runs
          the same refusal            ──►  confirmed: raised
          another refusal, SessionMiss, TokenSuperseded, a 503 from the register
                                      ──►  changed: that answer stands
-         auth cannot answer (unavailable, misconfigured, or a last-good copy)
+         auth cannot answer (unavailable, misconfigured, a last-good copy), or the re-read fails
                                      ──►  no_answer: the ORIGINAL refusal
 ```
 
@@ -327,7 +327,7 @@ One INFO line per re-check, `authz: recheck`, with `outcome`:
 | `overturned` | the fresh read passes | the handler runs; the copy now holds the new grant |
 | `confirmed` | the same refusal | that refusal |
 | `changed` | a different refusal, or auth's answer about the user (`SessionMiss`, `TokenSuperseded`, a grant missing from the register) | that answer |
-| `no_answer` | auth could not answer: `AuthzUnavailable` and subclasses, `AuthzMisconfigured`, or only a last-good copy | the **original** refusal, never a 5xx |
+| `no_answer` | auth could not answer: `AuthzUnavailable` and subclasses, `AuthzMisconfigured`, or only a last-good copy; or the re-read failed outright (a host cache or wrapper resolver raising) | the **original** refusal, never a 5xx |
 
 Fields: `outcome`, `denial`, `result` (`changed` and `no_answer` only), `capability`,
 `uri_template`, `copy_age_s`. No user, session or `Subject-Ref` value.

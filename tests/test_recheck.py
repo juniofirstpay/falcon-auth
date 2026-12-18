@@ -285,6 +285,41 @@ async def test_t5_when_auth_cannot_answer_the_original_refusal_stands(exc):
                           {"consequential": False, "fresh": True}]
 
 
+async def test_t5c_a_reread_that_fails_outright_is_no_answer_never_a_500():
+    """Code review on feat-51-recheck: an exception that is not an AuthzError -- a host wrapper
+    resolver raising its own -- must not turn the refusal into a 500."""
+    stub = _Stub(_principal(), RuntimeError("wrapper broke"))
+    hook = require(_enforcer(), stub, "orders:read", recheck=PROMOTIONS)
+    req, resp, _ = _request()
+    error, (line,) = await _run(hook, req, resp)
+    assert type(error) is OnboardingIncomplete
+    assert line["outcome"] == "no_answer" and line["result"] == "RuntimeError"
+
+
+async def test_t5d_a_host_cache_failing_on_the_rereads_write_is_no_answer():
+    """The same, through the real resolver: the fresh fetch succeeds, then a host Cache (not
+    RedisCache, which swallows transport failures) raises on writing the new copy."""
+    class _FailingWrites(_Mem):
+        broken = False
+
+        async def set(self, key, value, ttl):
+            if self.broken:
+                raise ConnectionError("cache down")
+            await super().set(key, value, ttl)
+
+    auth, mem, clock = _Auth(), _FailingWrites(), _Clock()
+    resolver = AuthServiceResolver(auth, TrustContextCache(mem, routine_ttl=60.0, clock=clock))
+    hook = require(_enforcer(), resolver, "orders:read", recheck=PROMOTIONS)
+    await _warm(auth, resolver, clock, grants=[ONB])
+    auth.grants = [CUST]
+    mem.broken = True
+    req, resp, _ = _request()
+    error, (line,) = await _run(hook, req, resp)
+    assert type(error) is OnboardingIncomplete
+    assert line["outcome"] == "no_answer" and line["result"] == "ConnectionError"
+    assert auth.calls == 1
+
+
 async def test_t5b_real_resolver_misconfigured_on_the_reread():
     auth, _, clock, _, resolver = _world()
     hook = require(_enforcer(), resolver, "orders:read", recheck=PROMOTIONS)
