@@ -403,7 +403,7 @@ async def test_a_fresh_read_has_age_zero_and_a_cached_copy_its_real_age():
     assert (await resolver._context("sess-1", "user-1", consequential=False))[1] == 0.0
     clock.now += 600
     auth.down = True
-    context, age = await resolver._context("sess-1", "user-1", consequential=False, max_age=60)
+    context, age, _ = await resolver._context("sess-1", "user-1", consequential=False, max_age=60)
     assert context.current_jti == "jti-1" and age == 600
 
 

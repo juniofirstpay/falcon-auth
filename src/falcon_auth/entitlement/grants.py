@@ -159,7 +159,9 @@ def select(
 
     if admitted == {"OPERATOR"}:
         if subject_header is not None:
-            raise SubjectNotReachable("a Subject-Ref on an OPERATOR-only route (RUL-177)")
+            raise SubjectNotReachable(
+                "a Subject-Ref on an OPERATOR-only route (RUL-177)", cause="operator_only"
+            )
         return Selection(grants=[g for g in held if grants[g].kind == "unbound"])
 
     # A route admitting CUSTOMER. An operator is served here only as a shadow session (§9).
@@ -167,7 +169,9 @@ def select(
     if actor == "OPERATOR" and not shadow:
         raise ActorTypeNotAdmitted("an operator on a customer route must be in a SHADOW session")
     if shadow and subject_header != principal.delegations[0].subject_ref:
-        raise SubjectNotReachable("a shadow session's Subject-Ref is missing or not its subject (H2)")
+        raise SubjectNotReachable(
+            "a shadow session's Subject-Ref is missing or not its subject (H2)", cause="shadow"
+        )
 
     if subject_header is None:
         return Selection(grants=[g for g in held if grants[g].kind == "self"])
@@ -191,7 +195,9 @@ def select(
             delegation_for[d.grant] = d.ref
     if not usable:
         # Unknown subject, or one without a live delegation: the same answer (H4).
-        raise SubjectNotReachable("no live delegation for this Subject-Ref (H4)")
+        raise SubjectNotReachable(
+            "no live delegation for this Subject-Ref (H4)", cause="no_live_delegation"
+        )
     return Selection(grants=usable, subject_ref=subject_header, delegation_for=delegation_for)
 
 

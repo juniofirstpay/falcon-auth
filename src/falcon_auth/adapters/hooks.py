@@ -34,7 +34,9 @@ called them can read it with :func:`principal_from_request`.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import warnings
+from collections.abc import Collection
 from typing import Any, Awaitable, Callable
 
 import falcon
@@ -46,11 +48,23 @@ from ..assurance.stepup import check_session_elevated
 from ..entitlement.enforcer import CapabilityEnforcer
 from ..entitlement.grants import CUSTOMER_GRANT, ONBOARDING_GRANT
 from ..entitlement.grants import select as select_grants
+from ..entitlement.recheck import NONE as RECHECK_NONE
+from ..entitlement.recheck import Recheck
 from ..entitlement.resolver import Resolver
-from ..errors import ActorTypeNotAdmitted, CapabilityDenied, OnboardingIncomplete, Unauthenticated
+from ..errors import (
+    ActorTypeNotAdmitted,
+    AuthzError,
+    AuthzMisconfigured,
+    AuthzUnavailable,
+    CapabilityDenied,
+    OnboardingIncomplete,
+    SubjectNotReachable,
+    Unauthenticated,
+)
 from ..eastwest.errors import MissingCapabilityError
 from ..eastwest.verifier import Principal, Verifier
 from ..planes import SERVICE
+from ..principal import Principal as UserPrincipal
 from .middleware import ACTOR_TYPES_ATTR
 from .rawbody import raw_body
 from .routing import UnregisteredRoute
@@ -64,6 +78,9 @@ _PRINCIPAL_CTX_ATTR = "eastwest_principal"
 SUBJECT_REF_HEADER = "Subject-Ref"
 
 logger = get_logger("falcon_auth.adapters.hooks")
+
+#: The resolver's logger name, so the re-check line reads ``authz: recheck`` (falcon-auth#51).
+_authz_logger = get_logger("authz")
 
 #: Where the resolved USER-plane principal is parked, for the rest of the request. A
 #: separate slot from the east-west one above on purpose: the two models share no field,
@@ -373,6 +390,26 @@ __all__ = (
 )
 
 
+def _require_fresh_kwarg(resolver: Any) -> None:
+    """``recheck=`` re-reads with ``resolve(..., fresh=True)``: refuse, at import, a resolver that
+    cannot take it, rather than 500 on the first request (falcon-auth#51)."""
+    try:
+        params = inspect.signature(resolver.resolve).parameters
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "require(recheck=...) needs resolver.resolve to accept `fresh=`, but its signature "
+            "cannot be read -- implement the Resolver protocol's `fresh` parameter"
+        ) from e
+    if "fresh" not in params and not any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        raise ValueError(
+            "require(recheck=...) re-reads with resolve(user, consequential=False, fresh=True), "
+            "but this resolver's resolve() accepts neither `fresh=` nor **kwargs -- implement the "
+            "Resolver protocol's `fresh` parameter, or leave recheck= unset"
+        )
+
+
 def require(
     enforcer: CapabilityEnforcer,
     resolver: Resolver,
@@ -381,6 +418,7 @@ def require(
     consequential: bool = False,
     fresh: bool = False,
     user_attr: str = "user",
+    recheck: Collection[Recheck] = RECHECK_NONE,
 ) -> HookFn:
     """Gate a user-plane route on `capability` -- with C-052's actor type and C-053's grant kinds.
 
@@ -415,6 +453,19 @@ def require(
     `fresh` forces a fresh trust-context read on a routine route too (C-079 §6: a service "may
     always pull fresh"). It is passed to the resolver only when set, so a host's own resolver that
     predates it keeps working on every route that does not ask for it.
+
+    `recheck` names the refusals to re-read fresh once before they stand (falcon-auth#51, C-079 §6):
+    a routine read may be served a cached copy that lacks a grant auth added since, and a refusal
+    the grant would have turned into a pass should not rest on the copy alone. Only a refusal
+    decided on the routine copy qualifies, matched by exact class: ``Recheck.ONBOARDING_INCOMPLETE``
+    (RUL-187), ``Recheck.NO_LIVE_DELEGATION`` (C-053 H4) and ``Recheck.CAPABILITY_DENIED``;
+    ``PROMOTIONS`` is the first two. The re-read is ``resolve(user, consequential=False,
+    fresh=True)``, so the resolver must accept ``fresh`` (or ``**kwargs``) -- refused here, at
+    import, otherwise. The fresh answer then stands: a pass overturns the refusal, and a refusal
+    or an answer about the user (``SessionMiss``, ``TokenSuperseded``) is raised as it is. When auth
+    cannot answer -- unavailable, misconfigured, or only a last-good copy served -- the ORIGINAL
+    refusal stands, so a re-check is never worse than none. One INFO line per re-check, ``authz:
+    recheck``, carries no user or session data. Default ``NONE``: v0.10.0's behaviour exactly.
     """
     _bind(enforcer, "knows", param="enforcer", factory="require")
     _bind(resolver, "resolve", param="resolver", factory="require")
@@ -435,6 +486,82 @@ def require(
     resolve_kw: dict[str, bool] = {"consequential": consequential}
     if fresh:
         resolve_kw["fresh"] = True
+
+    recheck_on = frozenset(recheck)
+    if recheck_on:
+        _require_fresh_kwarg(resolver)
+
+    def decide(
+        principal: UserPrincipal, req: Any, admitted: Any
+    ) -> tuple[UserPrincipal, AuthzError | None]:
+        """Which grants count, and does one open the route. No I/O.
+
+        Raises what selection raises (``ActorTypeNotAdmitted``, ``SubjectNotReachable``,
+        ``AuthzUnavailable``). A capability refusal is RETURNED with the principal it was decided
+        on (``opened_by`` None), so the hook parks it on the request before raising it.
+        """
+        selection = select_grants(
+            principal, admitted=admitted, subject_header=req.get_header(SUBJECT_REF_HEADER),
+            grants=register,
+        )
+        opened = enforcer.opened_by(selection.grants, capability)
+        decided = dataclasses.replace(
+            principal,
+            subject_ref=selection.subject_ref,
+            opened_by=opened,
+            opened_by_delegation=selection.delegation_for.get(opened) if opened else None,
+        )
+        if opened is not None:
+            return decided, None
+        if (
+            selection.subject_ref is None
+            and set(principal.entitlements) == {ONBOARDING_GRANT}
+            and enforcer.opened_by([CUSTOMER_GRANT], capability) is not None
+        ):
+            return decided, OnboardingIncomplete(
+                f"{capability} needs {CUSTOMER_GRANT}; the session holds only "
+                f"{ONBOARDING_GRANT} (RUL-187)"
+            )
+        return decided, CapabilityDenied(
+            f"missing entitlement for {capability}", capability=capability,
+        )
+
+    def not_found(
+        e: ActorTypeNotAdmitted, principal: UserPrincipal, req: Any, admitted: Any
+    ) -> Exception:
+        logger.warning(
+            "actor_type_mismatch", reason=str(e), actor_type=principal.actor_type,
+            session_kind=principal.session_kind, admitted=sorted(admitted),
+            uri_template=getattr(req, "uri_template", None),
+        )
+        return falcon.HTTPRouteNotFound()
+
+    def log_recheck(
+        outcome: str, original: AuthzError, first: UserPrincipal, req: Any,
+        result: str | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"outcome": outcome, "denial": type(original).__name__}
+        if result is not None:
+            fields["result"] = result
+        _authz_logger.info(
+            "recheck", **fields, capability=capability,
+            uri_template=getattr(req, "uri_template", None),
+            copy_age_s=round(first.context_age_s, 1),
+        )
+
+    def eligible(first: UserPrincipal, denial: AuthzError) -> bool:
+        """Re-check only a refusal decided on the routine copy, by EXACT class (SessionMiss is a
+        CapabilityDenied, and never qualifies)."""
+        if first.context_source != "copy":
+            return False
+        kind = type(denial)
+        if kind is OnboardingIncomplete:
+            return Recheck.ONBOARDING_INCOMPLETE in recheck_on
+        if isinstance(denial, SubjectNotReachable) and kind is SubjectNotReachable:
+            return denial.cause == "no_live_delegation" and Recheck.NO_LIVE_DELEGATION in recheck_on
+        if kind is CapabilityDenied:
+            return Recheck.CAPABILITY_DENIED in recheck_on
+        return False
 
     async def hook(
         req: Any, resp: Any, resource: Any, params: dict[str, Any], *_a: Any, **_kw: Any
@@ -460,41 +587,60 @@ def require(
             )
 
         principal = await resolver.resolve(user, **resolve_kw)
-        subject_header = req.get_header(SUBJECT_REF_HEADER)
-        if subject_header is not None:
-            resp.append_header("Vary", SUBJECT_REF_HEADER)          # H5
+        if req.get_header(SUBJECT_REF_HEADER) is not None:
+            resp.append_header("Vary", SUBJECT_REF_HEADER)          # H5, once
+        denial: AuthzError | None
         try:
-            selection = select_grants(
-                principal, admitted=admitted, subject_header=subject_header, grants=register,
-            )
+            decided, denial = decide(principal, req, admitted)
         except ActorTypeNotAdmitted as e:
-            logger.warning(
-                "actor_type_mismatch", reason=str(e), actor_type=principal.actor_type,
-                session_kind=principal.session_kind, admitted=sorted(admitted),
-                uri_template=getattr(req, "uri_template", None),
-            )
-            raise falcon.HTTPRouteNotFound() from e
+            raise not_found(e, principal, req, admitted) from e
+        except SubjectNotReachable as e:
+            if not eligible(principal, e):
+                raise
+            denial = e
+        else:
+            setattr(req.context, PRINCIPAL_ATTR, decided)
+            if denial is None:
+                return
+            if not eligible(principal, denial):
+                raise denial
+        original = denial
 
-        opened = enforcer.opened_by(selection.grants, capability)
-        principal = dataclasses.replace(
-            principal,
-            subject_ref=selection.subject_ref,
-            opened_by=opened,
-            opened_by_delegation=selection.delegation_for.get(opened) if opened else None,
-        )
-        setattr(req.context, PRINCIPAL_ATTR, principal)
-        if opened is None:
-            if (
-                selection.subject_ref is None
-                and set(principal.entitlements) == {ONBOARDING_GRANT}
-                and enforcer.opened_by([CUSTOMER_GRANT], capability) is not None
-            ):
-                raise OnboardingIncomplete(
-                    f"{capability} needs {CUSTOMER_GRANT}; the session holds only "
-                    f"{ONBOARDING_GRANT} (RUL-187)"
-                )
-            raise CapabilityDenied(
-                f"missing entitlement for {capability}", capability=capability,
-            )
+        # The re-check (falcon-auth#51): one fresh read, then the fresh answer stands.
+        fresh_error: AuthzError | None = None
+        try:
+            fresh_principal = await resolver.resolve(user, consequential=False, fresh=True)
+        except (AuthzUnavailable, AuthzMisconfigured) as e:
+            fresh_error = e
+        except AuthzError as e:
+            log_recheck("changed", original, principal, req, result=type(e).__name__)
+            raise
+        if fresh_error is not None:
+            log_recheck("no_answer", original, principal, req, result=type(fresh_error).__name__)
+            raise original
+        if fresh_principal.context_source == "last_good":
+            log_recheck("no_answer", original, principal, req, result="last_good")
+            raise original
+
+        try:
+            decided, denial = decide(fresh_principal, req, admitted)
+        except ActorTypeNotAdmitted as e:
+            log_recheck("changed", original, principal, req, result=type(e).__name__)
+            raise not_found(e, fresh_principal, req, admitted) from e
+        except SubjectNotReachable as e:
+            denial = e                      # a refusal, not a pass: judged below, like the others
+        except AuthzError as e:
+            log_recheck("changed", original, principal, req, result=type(e).__name__)
+            raise
+        else:
+            setattr(req.context, PRINCIPAL_ATTR, decided)
+            if denial is None:
+                log_recheck("overturned", original, principal, req)
+                return
+        if type(denial) is type(original):
+            log_recheck("confirmed", original, principal, req)
+        else:
+            log_recheck("changed", original, principal, req, result=type(denial).__name__)
+        raise denial
 
     return hook
