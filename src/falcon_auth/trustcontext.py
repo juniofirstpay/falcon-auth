@@ -240,6 +240,12 @@ class TrustContext(BaseModel):
     # Auth emits null for a session last minted before its column existed and not refreshed since.
     # The resolver's current-token check reads it (`entitlement.resolver.check_current_jti`).
     current_jti: str | None = None
+    # The fraud blocks on the session's user (`USER`) and phone (`DEVICE`); `[]` is none
+    # (falcon-auth#54, auth#769). Optional here for the rollout, as `current_jti` is: typed
+    # required, it would fail every read, on every route, wherever auth does not send it yet.
+    # ⛔ An absent field stays None, never [] -- "auth didn't say" is not "there is no block".
+    # Plain strings, not a closed set: a value auth adds later must not fail the whole context.
+    blocks: list[str] | None = None
 
     @model_validator(mode="after")
     def _schema_rules(self) -> "TrustContext":

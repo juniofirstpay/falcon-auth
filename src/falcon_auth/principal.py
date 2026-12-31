@@ -79,6 +79,13 @@ class Principal:
     context_source: ContextSource = field(default="fresh", compare=False)
     #: The context's age in seconds: ``0.0`` fresh, the copy's real age, ``inf`` if unknown.
     context_age_s: float = field(default=0.0, compare=False)
+    #: The fraud blocks auth reports on this session (falcon-auth#54): ``USER``, ``DEVICE``, both, or
+    #: ``()`` for none. ⛔ ``None`` is not "no block": the feed carried no ``blocks``, or there was no
+    #: feed (``GrantAllResolver``). falcon-auth refuses nothing on it; which operations a block stops
+    #: is the service's decision, and so is refusing on ``None``. A service that refuses payments on
+    #: it declares them ``consequential=True``: a routine copy can predate the block (C-079 §6). The
+    #: customer is never told that a block exists.
+    blocks: tuple[str, ...] | None = None
 
     def holds(self, entitlement: str) -> bool:
         return entitlement in self.entitlements

@@ -231,6 +231,8 @@ class AuthServiceResolver:
             actor_kind=context.actor_kind,
             session_kind=context.session_kind,
             delegations=tuple(context.delegations),
+            # `is None`, never truthiness: an absent field and an empty one mean different things.
+            blocks=None if context.blocks is None else tuple(context.blocks),
             context_source=source, context_age_s=age,
         )
 

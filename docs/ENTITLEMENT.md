@@ -367,6 +367,26 @@ request racing its own refresh); `PLAT0101` would log the user out. Under strict
 longer degrades a routine read to a last-good copy older than `jti_staleness` — the check cannot
 be made against it.
 
+### Fraud blocks (`principal.blocks`)
+
+Auth's trust context names the fraud blocks on the session's user and phone, and
+**`principal.blocks`** carries them. The package refuses nothing on it: which operations a block
+stops is the service's decision.
+
+| `principal.blocks` | what auth said |
+|---|---|
+| `()` | there is no block |
+| `("USER",)` · `("DEVICE",)` · `("USER", "DEVICE")` | the customer, the phone this session is on, or both |
+| any other value | a kind of block added since; it is passed through |
+| **`None`** | nothing: the feed carries no `blocks` (auth hasn't released it there), or there is no feed (`GrantAllResolver`) |
+
+- ⛔ **`None` is not `()`.** `if principal.blocks:` lets a missing field through as "no block", and
+  the check then does nothing without a sign. Test `is None` first, and refuse.
+- **Declare the operation `consequential=True`.** A routine copy can be up to `routine_ttl` old and
+  predate the block; a last-good copy can be older still.
+- **Never tell the customer** that a block exists. Answer as you do for an ordinary refusal, and
+  put the cause in the log.
+
 ---
 
 ## Who is calling, and whose records: actor types and grant kinds (C-052, C-053)
